@@ -28,7 +28,7 @@
 #   凭证文件位置：JWT=/etc/q2/jwt  AK=/etc/q2/ak  SK=/etc/q2/sk（可用 Q2_*_FILE 覆盖）
 # ==============================================================================
 # 【隐藏域名版】q2 一键部署 + 宿主机侧域名隐藏（在官方 bindfirst 基础上新增 [5/5]）
-#   版本指纹：Q2_BINDFIRST_HIDE_REV="v5-pure-fast-bindfirst-hide-2.5.2-20261127"
+#   版本指纹：Q2_BINDFIRST_HIDE_REV="v5-pure-fast-bindfirst-hide-2.5.3-20261202"
 #   基线     ：q2-staged/q2_oneclick_v5_pure_fast_bindfirst.sh
 #              @26e839cb6ea1059210ef1ac89082e68fbaee9be5（24162B md5=53fb9590753f5a54efef5e5c484822d1）
 #   新增步骤 ：[5/5] 下载并运行 q2_hide_dns.sh v1.5.0（容器内 resolv 同走 DoH）
@@ -124,7 +124,7 @@ FAIL=""; mark_fail() { FAIL="${FAIL} $1"; say "  ✗ 失败：$1"; }
 #   状态文件：/tmp/q2_deploy_status（每行 key=value，原子写入）
 # =============================================================================
 STATUS_FILE="${Q2_STATUS_FILE:-/tmp/q2_deploy_status}"
-Q2_BINDFIRST_HIDE_REV="${Q2_BINDFIRST_HIDE_REV:-v5-pure-fast-bindfirst-hide-2.5.2-20261127}"
+Q2_BINDFIRST_HIDE_REV="${Q2_BINDFIRST_HIDE_REV:-v5-pure-fast-bindfirst-hide-2.5.3-20261202}"
 status_set() { # key value...  —— 逐 key 覆盖写（不追加，避免重复行）
   local kv k v
   for kv in "$@"; do
@@ -267,44 +267,87 @@ say ""; say "===== [2/4] 部署：docker+预拉 ∥ Q2组件 → Q2业务 → 9�
 #       公网 CDN，实测仅 ~35KB/s；阿里云内网 mirrors.cloud.aliyuncs.com 实测 ~74MB/s（快约2000倍）。
 # 切口：本脚本每次把 OSS 安装脚本 curl 到 /tmp/_dk.sh 再 bash，故在 bash 前 sed 改写，
 #       无需 OSS 写权限、不改 OSS 脚本本体；对 docker 已就绪的机器完全不触发。
-# ---- DNS 根治（2026-11-27）：新机初始公网 DNS 解析不了 mirrors.cloud.aliyuncs.com →
-#      强行切内网源后 curl#6 → docker 装不上 → happ/SN/容器全链断裂。
-#      100.100.2.2/100.100.2.5 是阿里云全地域 VPC 内网 DNS，只有阿里云机器可达。
-#      幂等注入 + 「getent 解析 + curl 连通」双验证 + 最多 5 次重试（10s），不再试一次就放弃。
-#      注意：用重定向写 resolv.conf（保留符号链接目标），不用 sed -i（会切断 symlink）。
+# ---- DNS 根治（2026-12-02 / v2.5.3）：彻底绕开被 aliyun-assist chattr +i 锁死的 resolv.conf ----
+#      历史 bug：旧版靠「写 resolv.conf + 域名解析」探测内网源；新机 resolv.conf 只读（写入静默失败），
+#      且内网 DNS 解析时序不稳 → 探测误判失败 → 回退公网源 → yum 2~3KB/s 下 116MB 卡死（瑶瑶54 全军覆没）。
+#      根治：① 用 curl --resolve 直连内网 CDN VIP（100.100.2.148，阿里云全地域通用，实测各地域 HTTP 200），
+#              完全不依赖 DNS 解析；② 探测通过后把 VIP→域名固化到 /etc/hosts（OSS 脚本只重置 resolv.conf、
+#              不碰 hosts；hosts 优先级高于 DNS）——OSS 脚本内 curl 域名、yum baseurl 域名都会命中内网 IP；
+#              ③ resolv.conf 注入降级为 best-effort（写不进也不影响）；④ 二次用域名验证（靠 hosts）确保真可用。
 Q2_INTRA_DNS_BAK="/etc/resolv.conf.q2intra.bak"
+Q2_INTRA_HOSTS_MARK="# q2-intra-mirror"
+Q2_INTRA_VIP="100.100.2.148"
 q2_ensure_intra_dns() {
   local ih="mirrors.cloud.aliyuncs.com"
-  local _tmp _code _ip _i _ns
-  # 原始 resolv.conf 只备份一次；隐藏域名脚本在 [5/5] 会自行改写，不冲突
-  [ -f "$Q2_INTRA_DNS_BAK" ] || cp -p /etc/resolv.conf "$Q2_INTRA_DNS_BAK" 2>/dev/null
-  _tmp=$(mktemp /tmp/q2_resolv.XXXXXX 2>/dev/null) || _tmp="/tmp/q2_resolv.$$"
-  {
-    echo "nameserver 100.100.2.2"
-    echo "nameserver 100.100.2.5"
-    grep -vE '^nameserver[[:space:]]+100\.100\.2\.' /etc/resolv.conf 2>/dev/null
-  } > "$_tmp" 2>/dev/null
-  if [ -s "$_tmp" ]; then
-    cat "$_tmp" > /etc/resolv.conf 2>/dev/null
-  fi
-  rm -f "$_tmp" 2>/dev/null
-  for _i in 1 2 3 4 5; do
-    _ip=$(getent ahostsv4 "$ih" 2>/dev/null | awk 'NR==1{print $1}')
-    if [ -n "$_ip" ]; then
-      _code=$(curl --noproxy '*' -s -o /dev/null -m 8 -w '%{http_code}' "http://${ih}/docker-ce/" 2>/dev/null)
-      # ★ 只认 2xx/3xx/4xx：4xx(403/404) 说明主机可达、路径无索引而已，仍算内网源可用；
-      #   5xx(如公网线路回 502) 和 000(连不上) 一律不算，否则会误判可用又切到解析不了的内网源。
+  local _tmp _code _ip _i _ns _cand _ok=0
+  local _cands="${Q2_INTRA_VIP}"
+  # 候选内网 IP：硬编码 VIP 优先；getent 解析出的 IP 作为补充（去重）
+  for _cand in $(getent ahostsv4 "$ih" 2>/dev/null | awk '{print $1}' | sort -u); do
+    case " $_cands " in *" $_cand "*) ;; *) _cands="${_cands} ${_cand}";; esac
+  done
+
+  # ① 直连探测（--resolve 绕开 resolv.conf）：2xx/3xx/4xx 均算主机可达
+  for _i in 1 2 3; do
+    for _ip in $_cands; do
+      _code=$(curl --noproxy '*' --resolve "${ih}:80:${_ip}" -s -o /dev/null -m 8 -w '%{http_code}' "http://${ih}/docker-ce/" 2>/dev/null)
       case "$_code" in
-        2[0-9][0-9]|3[0-9][0-9]|4[0-9][0-9])
-          say "  [2.2] DNS 自愈成功：${ih} → ${_ip}（HTTP ${_code}），内网源可用"
-          return 0
-          ;;
+        2[0-9][0-9]|3[0-9][0-9]|4[0-9][0-9]) _ok=1; break ;;
       esac
-    fi
+    done
+    [ "$_ok" = "1" ] && break
     sleep 2
   done
-  _ns=$(grep '^nameserver' /etc/resolv.conf 2>/dev/null | tr '\n' ',' | sed 's/,$//')
-  say "  [2.2] ⚠️ DNS 自愈失败：${ih} 解析/连通不可用（nameserver=${_ns:-none}）"
+  if [ "$_ok" != "1" ]; then
+    _ns=$(grep '^nameserver' /etc/resolv.conf 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    say "  [2.2] ⚠️ 内网源直连探测失败（候选 ${_cands} 均不可用，nameserver=${_ns:-none}）"
+    return 1
+  fi
+
+  # ② 固化 hosts（幂等：先删旧标记行再追加；仅当 hosts 可读且临时文件非空才回写，绝不写空）
+  if [ -r /etc/hosts ]; then
+    grep -vF "$Q2_INTRA_HOSTS_MARK" /etc/hosts > /tmp/q2_hosts.$$ 2>/dev/null
+    if [ -s /tmp/q2_hosts.$$ ]; then
+      echo "${_ip} ${ih} ${Q2_INTRA_HOSTS_MARK}" >> /tmp/q2_hosts.$$ 2>/dev/null
+      if ! cat /tmp/q2_hosts.$$ > /etc/hosts 2>/dev/null; then
+        rm -f /tmp/q2_hosts.$$ 2>/dev/null
+        say "  [2.2] ⚠️ hosts 写入失败，回退公网源"
+        return 1
+      fi
+    fi
+    rm -f /tmp/q2_hosts.$$ 2>/dev/null
+  fi
+
+  # ③ resolv.conf 注入降级为 best-effort（写不进不影响，hosts 已兜底）
+  #    重跑机器若已被隐藏域名接管（nameserver=127.0.0.1）则跳过，避免覆盖 dnsmasq；
+  #    hosts 固化已足够让 docker 安装脚本和 yum 命中内网源。
+  [ -f "$Q2_INTRA_DNS_BAK" ] || cp -p /etc/resolv.conf "$Q2_INTRA_DNS_BAK" 2>/dev/null
+  if ! grep -qE '^nameserver[[:space:]]+127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
+    _tmp=$(mktemp /tmp/q2_resolv.XXXXXX 2>/dev/null) || _tmp="/tmp/q2_resolv.$$"
+    {
+      echo "nameserver 100.100.2.2"
+      echo "nameserver 100.100.2.5"
+      grep -vE '^nameserver[[:space:]]+100\.100\.2\.' /etc/resolv.conf 2>/dev/null
+    } > "$_tmp" 2>/dev/null
+    if [ -s "$_tmp" ]; then
+      cat "$_tmp" > /etc/resolv.conf 2>/dev/null || true
+    fi
+    rm -f "$_tmp" 2>/dev/null
+  fi
+
+  # ④ 二次验证：走域名（靠 hosts 命中内网 IP）必须通——OSS 脚本和 yum 用的都是域名
+  _code=$(curl --noproxy '*' -s -o /dev/null -m 8 -w '%{http_code}' "http://${ih}/docker-ce/" 2>/dev/null)
+  case "$_code" in
+    2[0-9][0-9]|3[0-9][0-9]|4[0-9][0-9])
+      say "  [2.2] 内网源自愈成功：直连 ${_ip} → ${ih}（HTTP ${_code}），hosts 已固化（绕开被锁 resolv.conf）"
+      return 0 ;;
+  esac
+  # 域名仍不通 → 清理 hosts 标记行，安全回退
+  if [ -r /etc/hosts ]; then
+    grep -vF "$Q2_INTRA_HOSTS_MARK" /etc/hosts > /tmp/q2_hosts.$$ 2>/dev/null
+    [ -s /tmp/q2_hosts.$$ ] && cat /tmp/q2_hosts.$$ > /etc/hosts 2>/dev/null
+    rm -f /tmp/q2_hosts.$$ 2>/dev/null
+  fi
+  say "  [2.2] ⚠️ hosts 固化后域名仍不通（HTTP ${_code}），回退公网源"
   return 1
 }
 
@@ -339,12 +382,17 @@ patch_docker_repo_intranet() {
       say "  [2.2] ✅ docker 安装脚本已切内网源 + 禁 fastestmirror（内网域名可解析）"
     fi
   else
-    # 内网 DNS 自愈失败 → 恢复原始 DNS + 保留 OSS 原公网源（慢但能装），绝不切内网
+    # 内网源不可用 → 清理 hosts 固化 + 恢复原始 DNS + 保留 OSS 原公网源（慢但能装），绝不切内网
+    if [ -r /etc/hosts ] && grep -qF "$Q2_INTRA_HOSTS_MARK" /etc/hosts 2>/dev/null; then
+      grep -vF "$Q2_INTRA_HOSTS_MARK" /etc/hosts > /tmp/q2_hosts.$$ 2>/dev/null
+      [ -s /tmp/q2_hosts.$$ ] && cat /tmp/q2_hosts.$$ > /etc/hosts 2>/dev/null
+      rm -f /tmp/q2_hosts.$$ 2>/dev/null
+    fi
     if [ -f "$Q2_INTRA_DNS_BAK" ]; then
       cp -p "$Q2_INTRA_DNS_BAK" /etc/resolv.conf 2>/dev/null
       rm -f "$Q2_INTRA_DNS_BAK" 2>/dev/null
     fi
-    say "  [2.2] ⚠️ 内网 DNS 自愈失败，回退公网源（较慢但可安装）+ 已禁 fastestmirror"
+    say "  [2.2] ⚠️ 内网源不可用，回退公网源（较慢但可安装）+ 已禁 fastestmirror"
   fi
   return 0
 }

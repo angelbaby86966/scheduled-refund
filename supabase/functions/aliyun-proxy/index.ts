@@ -19,11 +19,18 @@ function sbHeaders(extra?: Record<string, string>): Record<string, string> {
 
 // 阿里云 SWAS-OPEN 所有 API（包括 CreateOrder）都用地域 endpoint（swas.${regionId}.aliyuncs.com）
 // 没有 swas-open.aliyuncs.com 这个中心 endpoint（NXDOMAIN）
-// 根治（2026-12-16）：Supabase 新加坡出口 → 阿里云国内端点跨境链路中断（国内端点 22s 超时、
-// 海外端点 1.7s 可达）。实测海外端点 swas.ap-southeast-1.aliyuncs.com 带国内 RegionId 能正常
-// 操作国内地域资源（真 AK 验证 Code=OK）。故国内地域统一走新加坡端点绕开跨境断链，
-// RegionId 仍传真实国内地域；海外地域保持原端点不变。中心端点 swas.aliyuncs.com 不存在（NXDOMAIN）。
+//
+// ⚠️ 重要教训（2026-12-16）：海外端点 swas.ap-southeast-1.aliyuncs.com 虽然跨境可达、能读国内资源，
+// 但它的【库存池跟国内端点不是一池】——国内爆款套餐 c2m1s30b1（¥40 2核1G30G BGP）在国内端点有货、
+// 在海外端点报 SWAS_NOT_ENOUGH_ACTIVITY_STOCK（售罄）。所以下单必须走【国内端点】才能拿到国内库存。
+// 主路径：regionEndpoint 恢复国内地域端点（库存正确）。
+// 兜底：CreateOrder 对主路径用短超时探活，若跨境链路中断（fetch 超时）再 fallback 到海外端点，
+//      保证查询/下单至少不卡死；海外端点库存不全属已知限制，链路恢复后自动回到国内端点。
 function regionEndpoint(r: string) {
+  return `https://swas.${r}.aliyuncs.com/`;
+}
+// 海外兜底端点：仅在国内端点跨境超时时用于 CreateOrder 保底
+function regionEndpointFallback(r: string) {
   if (r && r.startsWith("cn-")) return `https://swas.ap-southeast-1.aliyuncs.com/`;
   return `https://swas.${r}.aliyuncs.com/`;
 }
@@ -210,7 +217,7 @@ async function hmac(key: string, data: string): Promise<string> {
 
 // V3 签名（OpenAPI 3.0）专用 - 用于必须使用 V3 的 API（如 CreateOrder）
 // 阿里云 SWAS-OPEN CreateOrder 同时要求：(1) ACS3-HMAC-SHA256 签名 (2) Commodity 用 flat 格式 (3) form-urlencoded body
-async function callAliyunV3(endpoint: string, action: string, params: Record<string, unknown>, ak: string, sk: string): Promise<any> {
+async function callAliyunV3(endpoint: string, action: string, params: Record<string, unknown>, ak: string, sk: string, timeoutMs: number = 30000): Promise<any> {
   // 把 params 拍平成 form-urlencoded (OpenAPI 3.0 map format: Parent.Field=value)
   const flat: string[] = [];
   function flatObj(prefix: string, obj: any) {
@@ -268,7 +275,7 @@ async function callAliyunV3(endpoint: string, action: string, params: Record<str
     method: "POST",
     headers: reqHeaders,
     body: form,
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await resp.text();
   let data: any;
@@ -511,7 +518,20 @@ Deno.serve(async (req:Request)=>{
         if (!params) return json({error:"缺少 params"},400);
         const regionId = params.RegionId || "cn-hangzhou";
         // 阿里云 SWAS-OPEN CreateOrder 要求 OpenAPI V3 签名 + JSON body（嵌套 Commodity 结构）
-        const data = await callAliyunV3(regionEndpoint(regionId), "CreateOrder", params, ak_id, ak_secret);
+        // 国内端点优先（库存池正确，国内爆款套餐只有这里有货）；短超时探活。
+        // 仅当国内端点跨境链路中断（网络/超时，非业务错误）才 fallback 海外端点保底。
+        let data: any;
+        try {
+          data = await callAliyunV3(regionEndpoint(regionId), "CreateOrder", params, ak_id, ak_secret, 20000);
+        } catch (e:any) {
+          const em = String(e?.message || e || "");
+          const isBusinessErr = /sold out|NotEnough|ActivityStock|Invalid|Denied|Forbidden|已售罄|库存|欠费|实名/i.test(em);
+          // 业务错误（售罄/参数/权限）说明请求已到达阿里云，不要再 fallback（fallback 也救不了，只会误导）
+          if (isBusinessErr) throw e;
+          // 网络层错误（超时/连接失败）→ 跨境链路断了，fallback 海外端点保底
+          console.log("[createOrder] 国内端点不可达，fallback 海外端点:", em.slice(0,160));
+          data = await callAliyunV3(regionEndpointFallback(regionId), "CreateOrder", params, ak_id, ak_secret, 30000);
+        }
         return json({success:true,data});
       }
       case "ListPlans":

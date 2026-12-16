@@ -3759,7 +3759,17 @@ async function resolveImageForRegion(regionId) {
 }
 
 // ====== 批量下单核心：调用阿里云 CreateOrder API ======
+// 防重锁：按钮 onclick 无禁用，连点两次会整批重复提交 → 可能重复下单/多扣费。
+// 锁放在函数内部（所有入口共用 app.js），try/finally 保证任何 return/异常都释放。
+var orderSubmitting = false;
+var orderTaskSeq = 0;   // 每任务唯一序号，用于生成稳定的幂等 ClientToken
 async function batchCreateInstances() {
+  if (orderSubmitting) {
+    log('⏳ 上一批下单仍在进行中，已忽略本次重复点击（避免重复下单）', 'warn');
+    return;
+  }
+  orderSubmitting = true;
+  try {
   var inputs = document.querySelectorAll('#orderRegionGrid input[type="number"]');
   var regionOrders = [];
 
@@ -3835,6 +3845,7 @@ async function batchCreateInstances() {
 
   // 实际下单处理函数（独立 try-catch，单个地区失败不影响其他地区；内置 3 次重试）
   async function processOrder(order, orderIndex, cred, credIndex) {
+    var orderTaskId = ++orderTaskSeq;
     log('📍 [' + cred.name + '] [' + (orderIndex+1) + '/' + regionOrders.length + '] ' + order.regionName + '：下单 ' + order.count + ' 台...', 'info');
     try {
       // 读取该地域当前选中的镜像
@@ -3864,13 +3875,14 @@ async function batchCreateInstances() {
         DataDiskSize: 0,
       };
 
-      // 幂等令牌：同一地区同一次批量任务用同一个 ClientToken，重试时不会重复下单
-      var clientToken = 'wb-' + credIndex + '-' + String(cred.ak_id).replace(/[^A-Za-z0-9]/g, '').slice(0, 8) + '-' + order.regionId + '-' + order.count + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+      // 幂等令牌：每任务生成一次，重试全程复用同一个 token（根治：token 不能放进重试循环，
+      // 否则每次重试换 token → 阿里云幂等失效 → 超时重试可能重复下单/多扣费）
+      var clientToken = 'wb-' + credIndex + '-' + String(cred.ak_id).replace(/[^A-Za-z0-9]/g, '').slice(0, 8) + '-' + order.regionId + '-' + order.count + '-' + String(orderTaskId) + '-' + Math.random().toString(36).slice(2, 10);
 
       // 🔄 重试：网络抖动 / Edge Function 偶发超时 / signal aborted 时自动重试
       // 🔧 v112：中断类错误立即重试（AbortError 多为瞬时中断，干等 2s 无收益）
       //          每次尝试记录耗时，一眼区分「服务端超时」与「网络瞬时中断」
-      var maxAttempts = 4;
+      var maxAttempts = 2;   // 根治：4→2 次。下单是慢 API，多次重试只会滚雪球拖到 8 分钟；幂等已由固定 ClientToken 保证
       var lastError = null;
       for (var attempt = 1; attempt <= maxAttempts; attempt++) {
         var attemptStart = Date.now();
@@ -3892,7 +3904,7 @@ async function batchCreateInstances() {
                 ClientToken: clientToken
               }
             })
-          }, 120000); // 下单超时 60s→120s：深圳等慢地区一次过，减少重试等待
+          }, 45000); // 根治：120s→45s。下单本身是建单（非创建实例），正常数秒返回；45s 足够，卡住就快速失败，配合幂等 token 安全重试
           // 🔧 v35 修复：用 resultJson 避免和外层 for 循环变量 j 冲突
           var resultJson = await resp.json();
           var response = resultJson.success ? resultJson.data : null;
@@ -3971,20 +3983,26 @@ async function batchCreateInstances() {
     console.warn('[app.js] 预热失败（不阻塞下单）', warmErr && warmErr.message);
   }
 
-  // 并发闸：jobs 分批串行，每批最多 6 个，批内保留 200ms 错峰，把「在途数」压到 6 以内
-  var ORDER_CONCURRENCY = 6;
-  var ORDER_STAGGER_MS = 200;
-  var batchCount = Math.ceil(jobs.length / ORDER_CONCURRENCY);
-  log('🚀 共 ' + jobs.length + ' 个任务，分 ' + batchCount + ' 批、每批最多 ' + ORDER_CONCURRENCY + ' 个', 'info');
-  for (var b = 0; b < jobs.length; b += ORDER_CONCURRENCY) {
-    var batch = jobs.slice(b, b + ORDER_CONCURRENCY);
-    await Promise.all(batch.map(function (job, k) {
-      return (async function () {
-        if (k > 0) await new Promise(function (r) { setTimeout(r, k * ORDER_STAGGER_MS); });
-        return processOrder(job.order, job.orderIndex, job.cred, job.credIndex);
-      })();
-    }));
+  // 根治③：令牌桶 + 有界并发（替代原「分批等齐」）。
+  // 原逻辑每批 6 个 Promise.all 等齐才进下一批 → 最慢一个卡 45s，整批陪等；24 job 分 4 批串行。
+  // 新逻辑：worker 池固定 ORDER_CONCURRENCY 个在途，谁空谁领下一个；令牌桶平滑发起速率，
+  // 慢任务只占自己那个 worker，不再拖垮其它任务。
+  var ORDER_CONCURRENCY = 4;   // 同时在途下单数（4 个凭证 × 多地域，压住 Edge Function 并发）
+  var ORDER_QPS = 3;           // 发起速率上限（每秒≤3 单，避开阿里云 CreateOrder 频控）
+  var orderBucket = makeTokenBucket(ORDER_CONCURRENCY, ORDER_QPS);
+  log('🚀 共 ' + jobs.length + ' 个任务：有界并发≤' + ORDER_CONCURRENCY + '、发起≤' + ORDER_QPS + '/s（令牌桶，慢任务不阻塞其它）', 'info');
+  var nextIdx = 0;
+  async function orderWorker() {
+    while (nextIdx < jobs.length) {
+      var myIdx = nextIdx++;
+      var job = jobs[myIdx];
+      await orderBucket.take(1);
+      await processOrder(job.order, job.orderIndex, job.cred, job.credIndex);
+    }
   }
+  var workers = [];
+  for (var w = 0; w < Math.min(ORDER_CONCURRENCY, jobs.length); w++) workers.push(orderWorker());
+  await Promise.all(workers);
 
   // 渲染订单结果
   renderOrderResults();
@@ -3992,6 +4010,9 @@ async function batchCreateInstances() {
   // 阿里云控制台订单列表链接
   log('💡 所有订单已生成，可在阿里云控制台「订单管理 → 我的订单」中查看并支付', 'info');
   log('🔗 https://usercenter2.aliyun.com/order/list?orderType=UNPAID', 'info');
+  } finally {
+    orderSubmitting = false;   // 防重锁释放：任何 return / 异常都会走到这里
+  }
 }
 
 function renderOrderResults() {

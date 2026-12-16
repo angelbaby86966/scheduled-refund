@@ -3758,6 +3758,65 @@ async function resolveImageForRegion(regionId) {
   return img;
 }
 
+// ====== 浏览器直连国内端点下单（V3 签名，2026-12-16）======
+// 背景：Supabase 新加坡节点→阿里云国内端点跨境链路中断（45s 超时）；海外端点库存池不同，
+//       国内爆款套餐 b1 在海外端点误报售罄。故下单改为【浏览器直连国内端点】：
+//       用户本机网络到国内端点 0.1s 可达，国内端点已开放 CORS（Access-Control-Allow-* 全放行，
+//       且 Allow-Headers 含 x-acs-* / Authorization），浏览器可安全直连。
+// CreateOrder 要求 OpenAPI V3 签名（ACS3-HMAC-SHA256），用 Web Crypto 实现，无需后端代理。
+async function _sha256Hex(str) {
+  var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+}
+async function _hmacSha256Hex(keyStr, dataStr) {
+  var key = await crypto.subtle.importKey('raw', new TextEncoder().encode(keyStr), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  var sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(dataStr));
+  return Array.prototype.map.call(new Uint8Array(sig), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+}
+function _flatObj(prefix, obj, out) {
+  Object.keys(obj || {}).forEach(function (k) {
+    var v = obj[k];
+    if (v === undefined || v === null) return;
+    if (typeof v === 'object' && !Array.isArray(v)) _flatObj(prefix + k + '.', v, out);
+    else if (Array.isArray(v)) v.forEach(function (it, i) { _flatObj(prefix + k + '.' + (i + 1) + '.', it, out); });
+    else out.push(prefix + k + '=' + encodeURIComponent(String(v)));
+  });
+}
+// 浏览器直连国内端点下 CreateOrder，返回解析后的 data（含 OrderId）
+async function createOrderDirect(regionId, params, akId, akSecret, timeoutMs) {
+  var endpoint = 'https://swas.' + regionId + '.aliyuncs.com/';
+  var flat = []; _flatObj('', params, flat);
+  var form = flat.join('&');
+  var formHash = await _sha256Hex(form);
+  var u = new URL(endpoint);
+  var headers = {
+    'host': u.host,
+    'x-acs-action': 'CreateOrder',
+    'x-acs-content-sha256': formHash,
+    'x-acs-date': new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    'x-acs-version': '2020-06-01'
+  };
+  var sortedKeys = Object.keys(headers).sort();
+  var canonicalHeaders = sortedKeys.map(function (k) { return k + ':' + String(headers[k]).trim() + '\n'; }).join('');
+  var canonicalRequest = 'POST\n' + u.pathname + '\n\n' + canonicalHeaders + '\n' + sortedKeys.join(';') + '\n' + formHash;
+  var sts = 'ACS3-HMAC-SHA256\n' + await _sha256Hex(canonicalRequest);
+  var signature = await _hmacSha256Hex(akSecret, sts);
+  var reqHeaders = Object.assign({}, headers, {
+    'content-type': 'application/x-www-form-urlencoded',
+    'Authorization': 'ACS3-HMAC-SHA256 Credential=' + akId + ',SignedHeaders=' + sortedKeys.join(';') + ',Signature=' + signature
+  });
+  var resp = await fetchWithTimeout(endpoint, {
+    method: 'POST', headers: reqHeaders, body: form
+  }, timeoutMs || 20000);
+  var text = await resp.text();
+  var data;
+  try { data = JSON.parse(text); } catch (e) { throw new Error('下单响应非JSON: ' + text.substring(0, 200)); }
+  if (data.Code || data.Message || data.code || data.message) {
+    throw new Error(data.Message || data.message || data.Code || data.code || ('HTTP ' + resp.status));
+  }
+  return data;
+}
+
 // ====== 批量下单核心：调用阿里云 CreateOrder API ======
 // 防重锁：按钮 onclick 无禁用，连点两次会整批重复提交 → 可能重复下单/多扣费。
 // 锁放在函数内部（所有入口共用 app.js），try/finally 保证任何 return/异常都释放。
@@ -3890,25 +3949,14 @@ async function batchCreateInstances() {
           if (attempt > 1) {
             log('⏳ [' + cred.name + '] ' + order.regionName + ' 第 ' + attempt + ' 次尝试...', 'warn');
           }
-          var resp = await fetchWithTimeout(PROXY_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'createOrder',
-              ak_id: akId,
-              ak_secret: akSecret,
-              params: {
-                RegionId: order.regionId,
-                OrderType: 'Buy',
-                Commodity: commodity,
-                ClientToken: clientToken
-              }
-            })
-          }, 45000); // 根治：120s→45s。下单本身是建单（非创建实例），正常数秒返回；45s 足够，卡住就快速失败，配合幂等 token 安全重试
-          // 🔧 v35 修复：用 resultJson 避免和外层 for 循环变量 j 冲突
-          var resultJson = await resp.json();
-          var response = resultJson.success ? resultJson.data : null;
-          if (!resultJson.success) throw new Error(resultJson.error || '下单失败');
+          // 🔧 2026-12-16：浏览器直连国内端点下单（绕开 Supabase→国内跨境断链 + 海外端点库存池不符）
+          // V3 签名在前端用 Web Crypto 完成，国内端点已开放 CORS，用户本机网络 0.1s 可达。
+          var response = await createOrderDirect(order.regionId, {
+            RegionId: order.regionId,
+            OrderType: 'Buy',
+            Commodity: commodity,
+            ClientToken: clientToken
+          }, akId, akSecret, 30000);
 
           if (response && response.OrderId) {
             log('✅ [' + cred.name + '] ' + order.regionName + ' 订单已创建：' + response.OrderId + '（' + order.count + ' 台，已生成待支付订单）', 'success');
@@ -3969,16 +4017,13 @@ async function batchCreateInstances() {
   });
   log('🚀 ' + creds.length + ' 个凭证 × ' + regionOrders.length + ' 个地域 = ' + jobs.length + ' 个下单任务（每批最多 6 个串行推进）', 'info');
 
-  // 🔥 预热：轻量探针唤醒 Edge Function + 建好 TLS 连接（实测 0.7~1.1s）；失败不阻塞下单
-  var ORDER_PROXY_URL = 'https://opauwtkivhjxlijfqaix.supabase.co/functions/v1/aliyun-proxy';
+  // 🔥 预热（2026-12-16 改为直连）：不再唤醒 Supabase 代理，改为预连第一个国内端点建 TLS。
+  // 直连本机网络 0.1s 可达，此步纯粹建连接、失败也不阻塞下单。
   try {
     var warmT0 = Date.now();
-    await fetchWithTimeout(ORDER_PROXY_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: '__warmup__' })
-    }, 15000);
-    log('🔥 Edge Function 连接预热完成（' + ((Date.now() - warmT0) / 1000).toFixed(1) + 's）', 'info');
+    var warmRegion = regionOrders.length ? regionOrders[0].regionId : 'cn-hangzhou';
+    await fetch('https://swas.' + warmRegion + '.aliyuncs.com/', { method: 'GET', mode: 'no-cors' });
+    log('🔥 国内端点连接预热完成（' + ((Date.now() - warmT0) / 1000).toFixed(1) + 's）', 'info');
   } catch (warmErr) {
     console.warn('[app.js] 预热失败（不阻塞下单）', warmErr && warmErr.message);
   }

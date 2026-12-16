@@ -19,7 +19,14 @@ function sbHeaders(extra?: Record<string, string>): Record<string, string> {
 
 // 阿里云 SWAS-OPEN 所有 API（包括 CreateOrder）都用地域 endpoint（swas.${regionId}.aliyuncs.com）
 // 没有 swas-open.aliyuncs.com 这个中心 endpoint（NXDOMAIN）
-function regionEndpoint(r: string) { return `https://swas.${r}.aliyuncs.com/`; }
+// 根治（2026-12-16）：Supabase 新加坡出口 → 阿里云国内端点跨境链路中断（国内端点 22s 超时、
+// 海外端点 1.7s 可达）。实测海外端点 swas.ap-southeast-1.aliyuncs.com 带国内 RegionId 能正常
+// 操作国内地域资源（真 AK 验证 Code=OK）。故国内地域统一走新加坡端点绕开跨境断链，
+// RegionId 仍传真实国内地域；海外地域保持原端点不变。中心端点 swas.aliyuncs.com 不存在（NXDOMAIN）。
+function regionEndpoint(r: string) {
+  if (r && r.startsWith("cn-")) return `https://swas.ap-southeast-1.aliyuncs.com/`;
+  return `https://swas.${r}.aliyuncs.com/`;
+}
 
 // 阿里云 BSS（计费）中心 endpoint —— 用于真正的退订（RefundInstance），能退款到原账户
 // 走 ProductCode 区分产品，SWAS 试 "swas"；不在地域里，是全局 endpoint

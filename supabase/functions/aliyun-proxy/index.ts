@@ -255,10 +255,13 @@ async function callAliyunV3(endpoint: string, action: string, params: Record<str
     "Authorization": `ACS3-HMAC-SHA256 Credential=${ak},SignedHeaders=${sortedKeys.join(";")},Signature=${signature}`,
   };
 
+  // 根治：服务端加 30s 超时兜底。此前 fetch 无 AbortSignal，客户端 45s abort 后服务端仍挂，
+  // 请求叠加拖垮 Edge Function。AbortSignal.timeout 为 Deno/Supabase Edge 原生支持。
   const resp = await fetch(endpoint, {
     method: "POST",
     headers: reqHeaders,
     body: form,
+    signal: AbortSignal.timeout(30000),
   });
   const text = await resp.text();
   let data: any;
